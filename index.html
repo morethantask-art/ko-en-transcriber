@@ -157,6 +157,10 @@
     <option value="class">상황: 수업 · 강의</option>
     <option value="none">상황: 구분 안 함</option>
   </select>
+  <select id="source" aria-label="소리 출처">
+    <option value="mic">소리: 마이크</option>
+    <option value="system">소리: 이 PC (유튜브 등)</option>
+  </select>
 </header>
 <div id="status">모델 준비 중…</div>
 <div id="bar"><div></div></div>
@@ -1261,15 +1265,33 @@ async function startRec() {
   ctx = new AudioContext();
   const workletUrl = URL.createObjectURL(new Blob([workletSrc], { type: 'application/javascript' }));
   const workletReady = ctx.audioWorklet.addModule(workletUrl);
+  const fromSystem = $('#source').value === 'system' && canCaptureSystem;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-    });
+    if (fromSystem) {
+      // 이 PC에서 나는 소리(탭·시스템)를 직접 받는다. 크롬은 video 없이 부를 수 없어서 화면도 함께 요청하지만 쓰지 않는다.
+      // 에코 제거·잡음 제거는 끈다: 켜 두면 PC가 내는 소리를 일부러 지운다.
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+        systemAudio: 'include',
+        selfBrowserSurface: 'exclude',
+      });
+      if (!stream.getAudioTracks().length) {
+        stream.getTracks().forEach((t) => t.stop());
+        throw new Error("공유 창에서 '탭 오디오 공유' 또는 '시스템 오디오 공유'를 켜 주세요");
+      }
+    } else {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+    }
   } catch (err) {
     ctx.close();
-    statusEl.textContent = '마이크 권한이 필요해요: ' + err.message;
+    statusEl.textContent = (fromSystem ? 'PC 소리를 받지 못했어요: ' : '마이크 권한이 필요해요: ') + err.message;
     return;
   }
+  // 공유 막대의 '공유 중지'를 누르면 녹음도 멈춘다
+  stream.getAudioTracks()[0].onended = () => { if (recording) stopRec(); };
   try { await ctx.resume(); } catch {}
   // 녹음마다 새 세션: 소리와 전사를 함께 보관한다
   newSession('mic');
@@ -1279,7 +1301,8 @@ async function startRec() {
 
   await workletReady;
   const src = ctx.createMediaStreamSource(stream);
-  node = new AudioWorkletNode(ctx, 'tap');
+  // PC 소리는 스테레오라서 한 채널로 섞어서 받는다 (왼쪽만 받으면 한쪽 소리가 빠질 수 있다)
+  node = new AudioWorkletNode(ctx, 'tap', { channelCount: 1, channelCountMode: 'explicit', channelInterpretation: 'speakers' });
   const base = 0;
   // 정밀 전사가 켜져 있으면 구간 소리를 모아 두었다가 녹음을 멈출 때 다시 전사한다
   const sess = session = $('#precise').value === 'off' ? null : [];
@@ -1300,7 +1323,7 @@ async function startRec() {
   watchdog = setTimeout(async () => {
     if (!recording || audioFrames > 0) return;
     try { await ctx.resume(); } catch {}
-    if (audioFrames === 0) statusEl.textContent = `마이크 소리가 들어오지 않아요 (오디오 상태: ${ctx.state}). 녹음 버튼을 다시 눌러 보세요.`;
+    if (audioFrames === 0) statusEl.textContent = `${fromSystem ? 'PC' : '마이크'} 소리가 들어오지 않아요 (오디오 상태: ${ctx.state}). 녹음 버튼을 다시 눌러 보세요.`;
   }, 3000);
 
   try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {}
@@ -1395,6 +1418,11 @@ $('#clear').onclick = async () => {
   updateQueue();
 };
 
+// 안드로이드·iOS 브라우저는 다른 앱 소리를 받을 수 없어서 마이크만 남긴다
+const canCaptureSystem = !!navigator.mediaDevices?.getDisplayMedia && !/Android|iPhone|iPad/i.test(navigator.userAgent);
+if (!canCaptureSystem) $('#source option[value=system]').remove();
+$('#source').value = canCaptureSystem ? store.get('source', 'mic') : 'mic';
+$('#source').onchange = () => store.set('source', $('#source').value);
 $('#lang').value = store.get('lang', 'auto');
 $('#model').value = store.get('model', 'onnx-community/whisper-base');
 $('#lang').onchange = () => store.set('lang', $('#lang').value);
