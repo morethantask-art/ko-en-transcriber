@@ -10,9 +10,9 @@ import {
 
 env.allowLocalModels = false;
 // 페이지가 cross-origin isolated면(서비스 워커가 헤더를 붙여 줌) CPU 전사를 여러 스레드로 돌린다.
-// 실시간·정밀 워커 두 개가 같이 돌 수 있어서 워커마다 코어의 절반, 최대 4개.
+// 실시간·정밀 워커 두 개가 같이 돌 수 있어서 워커마다 코어의 절반, 최대 8개 (24코어 PC에서 4개보다 빨랐고 12개는 오히려 느렸다).
 if (self.crossOriginIsolated) {
-  env.backends.onnx.wasm.numThreads = Math.max(1, Math.min(4, Math.floor((navigator.hardwareConcurrency || 4) / 2)));
+  env.backends.onnx.wasm.numThreads = Math.max(1, Math.min(8, Math.floor((navigator.hardwareConcurrency || 4) / 2)));
 }
 
 let model = null;

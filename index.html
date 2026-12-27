@@ -119,6 +119,12 @@
   #meter { height: 6px; background: var(--line); border-radius: 6px; overflow: hidden; }
   #meter > div { height: 100%; width: 0; background: var(--ko); transition: width .08s; }
   .tools { display: flex; gap: 6px; flex-wrap: wrap; }
+  /* 무엇을 녹음하는지, 소리가 들어오는지 알림 */
+  .clock { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  #srcNow { font-size: 13px; font-weight: 600; color: var(--rec); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #warn { margin: 0 16px 8px; padding: 8px 12px; border: 1px solid var(--rec); border-radius: 10px; font-size: 14px; background: var(--card); }
+  #warn[hidden], #mic[hidden] { display: none; }
+  select:disabled { opacity: .55; }
   .tools button, .tools label {
     background: var(--card); border: 1px solid var(--line); border-radius: 9px; padding: 5px 10px; font-size: 13px; cursor: pointer;
   }
@@ -138,6 +144,7 @@
     <option value="onnx-community/whisper-tiny">빠름 (tiny)</option>
     <option value="onnx-community/whisper-base" selected>보통 (base)</option>
     <option value="onnx-community/whisper-small">정확 (small · 느림)</option>
+    <option value="chrome">Chrome 내장 음성 인식 (실험)</option>
   </select>
   <select id="device" aria-label="처리 방식">
     <option value="auto">GPU</option>
@@ -161,9 +168,11 @@
     <option value="mic">소리: 마이크</option>
     <option value="system">소리: 이 PC (유튜브 등)</option>
   </select>
+  <select id="mic" aria-label="마이크 선택"><option value="">마이크: 기본</option></select>
 </header>
 <div id="status">모델 준비 중…</div>
 <div id="bar"><div></div></div>
+<div id="warn" role="alert" hidden></div>
 <div id="player" hidden>
   <button id="play" aria-label="재생">▶</button>
   <input id="pseek" type="range" min="0" max="1" step="0.1" value="0" aria-label="재생 위치">
@@ -175,7 +184,7 @@
 <footer>
   <button id="rec" disabled aria-label="녹음"><span class="dot"></span><span class="sq"></span></button>
   <div class="side">
-    <div id="timer">00:00</div>
+    <div class="clock"><div id="timer">00:00</div><div id="srcNow"></div></div>
     <div id="meter"><div></div></div>
     <div class="tools">
       <button id="copy" disabled>복사</button>
@@ -236,11 +245,15 @@ let gpuFallback = false; // GPU가 느려서 CPU로 바꿨는지
 let pDevice = null;
 // 'GPU'를 골랐어도, 이 기기에서 GPU가 느렸던 적이 있으면 CPU로 시작한다.
 // (처리 방식을 다시 고르면 그 기억을 지우고 GPU를 다시 시도한다)
-function engineDevice() {
+// 기억은 모델마다 따로 한다: small이 GPU에서 느렸다고 가벼운 base까지 CPU로 돌리면 오히려 느려진다.
+const slowKey = (model) => 'gpuSlow:' + model;
+function engineDevice(model) {
   const v = $('#device').value;
-  if (v === 'auto' && (gpuFallback || store.get('gpuSlow', '') === '1')) return 'wasm';
+  if (v === 'auto' && store.get(slowKey(model), '') === '1') return 'wasm';
   return v;
 }
+// 'Chrome 내장'을 골라도 파일 전사와 실패했을 때를 위해 Whisper(base)를 함께 준비한다
+const whisperModel = () => ($('#model').value === 'chrome' ? 'onnx-community/whisper-base' : $('#model').value);
 const segEls = new Map();      // 실시간 전사 대기 중인 구간: id → {el, t}
 const groupEls = new Map();    // 정밀 전사 대기 중인 묶음: id → {el, t, segs}
 const segWaiters = new Map();  // 실시간 결과를 기다리는 정밀 전사: 구간 id → resolve
@@ -248,6 +261,7 @@ const refiningSegs = new Set(); // 정밀 전사 중인 구간 id (해당 초안
 const refinedSegs = new Set();  // 이미 정밀 결과로 바뀐 구간 id (늦게 온 실시간 결과는 버림)
 const lines = []; // {t, lang, text, seg?, fine?}
 let preciseTotal = 0, preciseDone = 0;
+const draftSize = new Map(); // 구간 id → 초안 글자 수 (정밀 결과가 빠뜨린 게 없는지 비교)
 
 // 모델 다운로드 진행률 표시 (워커마다 따로 셈)
 function progressHandler(label) {
@@ -284,7 +298,7 @@ function startWorker() {
       // GPU가 너무 느려서 엔진이 스스로 CPU로 바꿨다
       liveDevice = m.device;
       gpuFallback = true;
-      store.set('gpuSlow', '1'); // 다음에 켤 때는 처음부터 CPU로
+      store.set(slowKey(whisperModel()), '1'); // 다음에 켤 때 이 모델은 처음부터 CPU로
       updateQueue();
     } else if (m.type === 'result') {
       if (typeof m.id === 'string') onPartialResult(m); else onResult(m);
@@ -292,7 +306,7 @@ function startWorker() {
       statusEl.textContent = '모델 로드 실패: ' + m.message;
     }
   };
-  worker.postMessage({ type: 'load', model: $('#model').value, device: engineDevice() });
+  worker.postMessage({ type: 'load', model: whisperModel(), device: engineDevice(whisperModel()) });
 }
 
 // 정밀 전사 워커는 처음 쓸 때 만든다 (small은 처음 한 번 수백 MB를 내려받는다)
@@ -306,7 +320,7 @@ function preciseModel() {
 function ensurePreciseWorker() {
   const model = preciseModel();
   if (model === 'off') return null;
-  if (pworker && pModel === model && pDevice === engineDevice()) return pworker;
+  if (pworker && pModel === model && pDevice === engineDevice(model)) return pworker;
   pworker?.terminate();
   pready = false; pModel = model;
   pworker = new Worker('worker.js', { type: 'module' });
@@ -316,6 +330,7 @@ function ensurePreciseWorker() {
     if (m.type === 'progress') onProgress(m);
     else if (m.type === 'status') { barEl.style.display = 'none'; statusEl.textContent = '정밀 전사: ' + m.text; }
     else if (m.type === 'ready') { pready = true; barEl.style.display = 'none'; updateQueue(); }
+    else if (m.type === 'device') { pDevice = m.device; store.set(slowKey(model), '1'); }
     else if (m.type === 'result') onPreciseResult(m);
     else if (m.type === 'error') {
       barEl.style.display = 'none';
@@ -323,7 +338,7 @@ function ensurePreciseWorker() {
       failPrecise();
     }
   };
-  pDevice = engineDevice();
+  pDevice = engineDevice(model);
   pworker.postMessage({ type: 'load', model, device: pDevice });
   return pworker;
 }
@@ -403,6 +418,7 @@ function onResult(m) {
   segWaiters.delete(m.id);
   if (seg && !junk && !refinedSegs.has(m.id)) {
     const line = { t: seg.t, lang: m.lang, text: applyLearned(cleanRepeats(m.text)), seg: m.id };
+    draftSize.set(m.id, squash(line.text).n.length);
     withLines(seg.sid, (ls) => ls.push(line));
   }
   render();
@@ -618,10 +634,12 @@ function hintText(maxLen = 160, withCategory = true) {
   return head + out.join(' ') + '.';
 }
 
-function startEdit(el, l) {
+let editTa = null; // 고치는 중인 입력창 (커서 위치를 재생에 쓴다)
+function startEdit(el, l, caret = null) {
   if (editing || !el.isConnected) return;
-  // 재생 중에 고치려고 누르면 그 자리에서 멈춘다 (▶ 버튼을 누르면 멈춘 곳부터 이어서 듣는다)
-  if (!audioEl.paused) { stopAt = null; audioEl.pause(); }
+  // 고치는 동안에는 이 줄의 소리만 다룬다. ▶를 누르면 커서가 있는 곳부터 이 줄 끝까지만 들려준다.
+  stopAt = null;
+  if (!audioEl.paused) audioEl.pause();
   editing = l;
   if (l.seg != null) editedSegs.add(l.seg);
   const textEl = el.querySelector('.text');
@@ -637,20 +655,23 @@ function startEdit(el, l) {
     // 고치면서 그 부분 소리를 들어 본다. 누를 때 입력창이 닫히지 않게 포커스를 뺏지 않는다
     const listen = document.createElement('button');
     listen.type = 'button';
-    listen.textContent = '▶ 이 부분 듣기';
+    listen.textContent = '▶ 커서부터 듣기';
     listen.addEventListener('pointerdown', (e) => e.preventDefault());
-    listen.addEventListener('click', () => playFrom(l, true));
+    listen.addEventListener('click', playFromCursor);
     hint.append(listen);
   }
   hint.append('Enter 저장 · Esc 취소 · 모두 지우고 저장하면 줄 삭제');
   wrap.append(ta, hint);
   textEl.replaceWith(wrap);
+  editTa = ta;
   ta.focus();
+  // 누른 글자 자리에 커서를 둔다
+  if (caret != null) ta.setSelectionRange(caret, caret);
   let done = false;
   const finish = (save) => {
     if (done) return;
     done = true;
-    editing = null;
+    editing = null; editTa = null;
     if (save) {
       const nt = ta.value.replace(/\s+/g, ' ').trim();
       if (!nt) {
@@ -663,7 +684,11 @@ function startEdit(el, l) {
       persist();
     }
     renderQueued = false;
+    stopAt = null;
+    if (!audioEl.paused) audioEl.pause();
     render();
+    // 고친 뒤 ▶를 누르면 고친 줄의 처음부터 이어서 들으며 확인한다
+    if (lines.includes(l)) rewindTo(l);
     updateQueue();
   };
   ta.addEventListener('keydown', (e) => {
@@ -678,7 +703,15 @@ transcriptEl.addEventListener('click', (e) => {
   if (!el || !el._line || el.classList.contains('pending') || e.target.closest('textarea, button')) return;
   // 시각을 누르면 그 줄부터 듣고, 글자를 누르면 고친다
   if (e.target.closest('.meta') && playFrom(el._line)) return;
-  startEdit(el, el._line);
+  // 누른 자리가 몇 번째 글자인지 (그 자리에 커서를 두고, 거기서부터 들을 수 있게)
+  let caret = null;
+  const hit = document.caretRangeFromPoint?.(e.clientX, e.clientY), textEl = el.querySelector('.text');
+  if (hit && textEl.contains(hit.startContainer)) {
+    const r = document.createRange();
+    r.setStart(textEl, 0); r.setEnd(hit.startContainer, hit.startOffset);
+    caret = r.toString().length;
+  }
+  startEdit(el, el._line, caret);
 });
 
 // 고친 말 목록 창
@@ -773,8 +806,13 @@ function onPreciseResult(m) {
   const text = m.text ? applyLearned(cleanRepeats(m.text)) : '';
   // 사용자가 그 사이에 고친 줄이 있으면 고친 내용을 지키려고 초안을 그대로 둔다
   const userEdited = [...ids].some((id) => editedSegs.has(id));
+  // 정밀 모델이 문장을 통째로 빠뜨리는 경우가 있다 (같은 문장을 되풀이하면 절반만 적었다).
+  // 초안보다 눈에 띄게 짧으면 빠뜨린 것으로 보고 초안을 그대로 둔다.
+  const draftLen = [...ids].reduce((n, id) => n + (draftSize.get(id) || 0), 0);
+  for (const id of ids) draftSize.delete(id);
+  const lost = squash(text).n.length < draftLen * 0.6;
   // 정밀 결과가 비었거나 이상하면 초안을 그대로 둔다
-  if (!m.error && text && !isJunk(text) && !userEdited) {
+  if (!m.error && text && !lost && !isJunk(text) && !userEdited) {
     for (const id of ids) {
       refinedSegs.add(id);
       const pending = segEls.get(id);
@@ -829,8 +867,9 @@ function splitBySegments(text, segs, liveText) {
 // Whisper가 무음에서 흔히 만들어내는 문구 걸러내기
 const JUNK = [/^\(.*\)$/, /^\[.*\]$/, /^♪+$/, /시청해\s*주셔서\s*감사합니다/, /구독과\s*좋아요/, /^thank you\.?$/i, /^thanks for watching/i, /^you$/i, /^\.+$/];
 const isJunk = (t) => JUNK.some((r) => r.test(t.trim()));
-// 긴 구간에서 Whisper가 같은 말을 계속 되풀이하는 경우가 있어, 3번 이상 연속 반복은 한 번으로 줄인다
-const cleanRepeats = (t) => t.replace(/(.{4,40}?)(?:[\s,.]*\1){2,}/g, '$1').trim();
+// 긴 구간에서 Whisper가 같은 말을 계속 되풀이하는 경우가 있어, 5번 이상 연속 반복은 한 번으로 줄인다
+// (3번이면 후렴이나 강조처럼 실제로 되풀이한 말까지 지워졌다)
+const cleanRepeats = (t) => t.replace(/(.{4,40}?)(?:[\s,.]*\1){4,}/g, '$1').trim();
 
 function updateQueue() {
   if (!ready) return;
@@ -840,7 +879,7 @@ function updateQueue() {
   const cat = currentCategory();
   const catText = cat ? ` · 상황: ${CATEGORIES[cat].label}${$('#category').value === 'auto' ? ' (자동)' : ''}` : '';
   const dev = liveDevice ? ` · ${liveDevice === 'webgpu' ? 'GPU' : 'CPU'}${liveDevice === 'wasm' && window.crossOriginIsolated ? ' 여러 스레드' : ''}${liveDevice === 'wasm' && $('#device').value === 'auto' ? ' (이 기기는 GPU가 느려서 CPU 사용)' : ''}` : '';
-  statusEl.textContent = (parts.length ? parts.join(' · ') : (recording ? '녹음 중 · 말하면 바로 전사돼요' : '준비 완료')) + dev + catText;
+  statusEl.textContent = (parts.length ? parts.join(' · ') : (recording ? (chromeRec ? '녹음 중 · Chrome 내장 음성 인식' : '녹음 중 · 말하면 바로 전사돼요') : '준비 완료')) + (chromeRec ? '' : dev) + catText;
   const has = lines.length > 0;
   $('#copy').disabled = $('#saveTxt').disabled = !has;
 }
@@ -1148,22 +1187,61 @@ function tick() {
 audioEl.addEventListener('timeupdate', sync);
 function sync() {
   const t = audioEl.currentTime;
-  if (stopAt != null && t >= stopAt) { audioEl.pause(); stopAt = null; }
+  if (stopAt != null && t >= stopAt) {
+    audioEl.pause(); stopAt = null;
+    if (editing) { audioEl.currentTime = cursorTime(); return; } // 끝나면 커서 자리로 돌아가 다시 들을 수 있게
+  }
   seekEl.value = t;
   ptimeEl.textContent = `${fmt(t)} / ${fmt(cur.duration)}`;
   let l = null;
-  for (const x of lines) { if (x.t <= t + 0.05) l = x; else break; }
+  for (const x of lines) { if (x.t <= t + 0.21) l = x; else break; } // 줄은 0.2초 앞에서 재생을 시작한다
   if (editing) l = nowLine; // 고치는 중에는 줄 강조를 옮기지 않는다
   setNowLine(l, t);
 }
 audioEl.addEventListener('play', () => { playBtn.textContent = '❚❚'; tick(); });
 audioEl.addEventListener('pause', () => { playBtn.textContent = '▶'; tick(); });
 audioEl.addEventListener('ended', () => { playBtn.textContent = '▶'; });
-playBtn.onclick = () => { stopAt = null; audioEl.paused ? audioEl.play() : audioEl.pause(); };
+// 고치는 중에 ▶를 눌러도 입력창이 닫히지 않게 한다
+playBtn.addEventListener('pointerdown', (e) => { if (editing) e.preventDefault(); });
+playBtn.addEventListener('mousedown', (e) => { if (editing) e.preventDefault(); });
+playBtn.onclick = () => {
+  if (!audioEl.paused) { audioEl.pause(); return; }
+  if (editing) { playFromCursor(); return; }
+  stopAt = null;
+  audioEl.play();
+};
 seekEl.oninput = () => { audioEl.currentTime = +seekEl.value; tick(); };
 $('#prate').onchange = () => { audioEl.playbackRate = +$('#prate').value; };
 transcriptEl.addEventListener('wheel', () => (userScrollAt = Date.now()), { passive: true });
 transcriptEl.addEventListener('touchmove', () => (userScrollAt = Date.now()), { passive: true });
+
+// 한 줄에서 실제로 말한 길이. 다음 줄까지 오래 비어 있으면 그 침묵은 뺀다 (한 구간은 최대 MAX_SEG초)
+function lineSpan(l) {
+  const gap = lineEnd(lines.indexOf(l)) - l.t;
+  return Math.min(gap, Math.max(MAX_SEG + 0.5, l.text.length / 4));
+}
+// 커서가 있는 글자의 소리 위치. 낱말별 시각이 없어서 글자 수 비율로 어림하고, 앞을 놓치지 않게 0.5초 당긴다.
+function cursorTime() {
+  const l = editing, span = lineSpan(l), len = editTa?.value.length || 1;
+  const at = l.t + (Math.min(editTa?.selectionStart ?? 0, len) / len) * span - 0.5;
+  return Math.max(0, l.t - 0.2, Math.min(at, l.t + span - 1.5));
+}
+function playFromCursor() {
+  if (!editing || playerEl.hidden) return;
+  audioEl.pause();
+  audioEl.currentTime = cursorTime();
+  stopAt = editing.t + lineSpan(editing) + 0.2;
+  audioEl.play();
+}
+
+// 재생 위치만 줄 처음으로 옮긴다 (소리는 내지 않는다)
+function rewindTo(l) {
+  if (playerEl.hidden) return;
+  audioEl.currentTime = Math.max(0, l.t - 0.2);
+  seekEl.value = audioEl.currentTime;
+  ptimeEl.textContent = `${fmt(l.t)} / ${fmt(cur.duration)}`;
+  if (!editing) setNowLine(l, l.t);
+}
 
 // 줄의 시각을 누르면 그곳부터 듣는다
 function playFrom(l, onlyThisLine = false) {
@@ -1259,37 +1337,87 @@ function makeResampler(from, to) {
   };
 }
 
+// 마이크 목록. 이름은 마이크 권한을 준 뒤에만 보인다.
+async function fillMics() {
+  const sel = $('#mic');
+  const all = await navigator.mediaDevices?.enumerateDevices?.().catch(() => []) || [];
+  const mics = all.filter((d) => d.kind === 'audioinput' && d.label && !['default', 'communications'].includes(d.deviceId));
+  const want = store.get('mic', '');
+  sel.replaceChildren(new Option('마이크: 기본', ''), ...mics.map((d) => new Option('마이크: ' + d.label.replace(/\s*\([0-9a-f]{4}:[0-9a-f]{4}\)$/i, '').replace(/\s+/g, ' '), d.deviceId)));
+  sel.value = mics.some((d) => d.deviceId === want) ? want : '';
+  syncSource();
+}
+function syncSource() { $('#mic').hidden = $('#source').value !== 'mic'; }
+async function openMic() {
+  const base = { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+  const id = $('#mic').value;
+  if (id) {
+    try { return await navigator.mediaDevices.getUserMedia({ audio: { ...base, deviceId: { exact: id } } }); }
+    catch (err) { if (err.name !== 'OverconstrainedError' && err.name !== 'NotFoundError') throw err; } // 뽑힌 마이크면 기본으로
+  }
+  return navigator.mediaDevices.getUserMedia({ audio: base });
+}
+
+// ---------- 소리가 안 들어올 때 알림 ----------
+const warnEl = $('#warn');
+const warn = (text) => { warnEl.textContent = text || ''; warnEl.hidden = !text; };
+const SILENT_SEC = 15;
+let lastSoundAt = 0, recSource = 'mic', warnHold = 0;
+function checkSilence() {
+  if (!recording || Date.now() < warnHold) return;
+  if (Date.now() - lastSoundAt < SILENT_SEC * 1000) { warn(''); return; }
+  warn(recSource === 'mic'
+    ? "마이크에 소리가 들어오지 않아요. 마이크 선택과 음소거를 확인하세요. 유튜브처럼 이 PC에서 나는 소리는 녹음을 멈추고 '소리: 이 PC'로 바꾸세요."
+    : 'PC 소리가 들어오지 않아요. 영상이 재생 중인지, 탭이 음소거되지 않았는지 확인하세요.');
+}
+
+let startToken = 0, starting = false;
+function setStarting(on) {
+  starting = on;
+  $('#source').disabled = $('#mic').disabled = on || recording;
+}
 async function startRec() {
+  const token = ++startToken; // 권한 창이 뜬 동안 버튼을 다시 누르면 취소한다
+  setStarting(true); warn('');
   // AudioContext는 버튼을 누른 직후에 만들어야 한다. 마이크 권한 창을 거친 뒤에 만들면
   // 안드로이드 크롬에서 '일시정지' 상태로 시작해서 소리가 전혀 들어오지 않는다.
   ctx = new AudioContext();
   const workletUrl = URL.createObjectURL(new Blob([workletSrc], { type: 'application/javascript' }));
   const workletReady = ctx.audioWorklet.addModule(workletUrl);
   const fromSystem = $('#source').value === 'system' && canCaptureSystem;
+  const myCtx = ctx;
+  let got = null;
+  // 권한이 있어도 마이크가 끝내 열리지 않는 경우가 있었다. 아무 표시 없이 기다리지 않게 알린다
+  const slow = setTimeout(() => { if (token === startToken && !fromSystem) warn('마이크가 아직 열리지 않았어요. 권한 창이 떠 있으면 허용을 누르세요. 창이 없으면 다른 탭이나 앱이 마이크를 쓰는지 확인하세요. 빨간 버튼을 다시 누르면 취소돼요.'); }, 6000);
   try {
     if (fromSystem) {
       // 이 PC에서 나는 소리(탭·시스템)를 직접 받는다. 크롬은 video 없이 부를 수 없어서 화면도 함께 요청하지만 쓰지 않는다.
       // 에코 제거·잡음 제거는 끈다: 켜 두면 PC가 내는 소리를 일부러 지운다.
-      stream = await navigator.mediaDevices.getDisplayMedia({
+      got = await navigator.mediaDevices.getDisplayMedia({
         video: true,
         audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
         systemAudio: 'include',
         selfBrowserSurface: 'exclude',
       });
-      if (!stream.getAudioTracks().length) {
-        stream.getTracks().forEach((t) => t.stop());
+      if (!got.getAudioTracks().length) {
+        got.getTracks().forEach((t) => t.stop());
         throw new Error("공유 창에서 '탭 오디오 공유' 또는 '시스템 오디오 공유'를 켜 주세요");
       }
     } else {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      });
+      got = await openMic();
     }
   } catch (err) {
-    ctx.close();
+    clearTimeout(slow);
+    myCtx.close();
+    if (token !== startToken) return;
+    warn(''); setStarting(false);
     statusEl.textContent = (fromSystem ? 'PC 소리를 받지 못했어요: ' : '마이크 권한이 필요해요: ') + err.message;
     return;
   }
+  clearTimeout(slow);
+  if (token !== startToken) { got.getTracks().forEach((t) => t.stop()); myCtx.close(); return; } // 기다리는 동안 취소됨
+  stream = got; warn('');
+  recSource = fromSystem ? 'system' : 'mic';
   // 공유 막대의 '공유 중지'를 누르면 녹음도 멈춘다
   stream.getAudioTracks()[0].onended = () => { if (recording) stopRec(); };
   try { await ctx.resume(); } catch {}
@@ -1308,8 +1436,10 @@ async function startRec() {
   const sess = session = $('#precise').value === 'off' ? null : [];
   if (sess) sess.sid = cur.id;
   // 정밀 전사 모델은 녹음을 멈춘 뒤에 준비한다. 녹음 중에 준비하면 실시간 전사와 CPU를 나눠 써서 느려진다
-  segmenter = new Segmenter((s, t) => sendSegment(s, base + t, sess), (s, t) => sendPartial(s, base + t));
-  segmenter.level = (rms) => (meterFill.style.width = Math.min(100, rms * 600) + '%');
+  segmenter = new Segmenter(
+    (s, t) => { if (chromeRec) chromeRec.hold(s, base + t); else sendSegment(s, base + t, sess); },
+    (s, t) => { if (!chromeRec) sendPartial(s, base + t); });
+  segmenter.level = (rms) => { meterFill.style.width = Math.min(100, rms * 600) + '%'; if (rms > 0.004) lastSoundAt = Date.now(); };
   const resample = makeResampler(ctx.sampleRate, SR);
   audioFrames = 0;
   // 같은 16kHz 소리를 저장하고 전사에도 쓴다 → 전사 줄의 시각과 녹음 위치가 정확히 맞는다
@@ -1329,18 +1459,96 @@ async function startRec() {
   try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {}
 
   recording = true;
+  setStarting(false);
+  lastSoundAt = Date.now();
+  const micName = stream.getAudioTracks()[0].label.replace(/\s*\([0-9a-f]{4}:[0-9a-f]{4}\)$/i, '').replace(/\s+/g, ' ');
+  $('#srcNow').textContent = fromSystem ? 'PC 소리 녹음 중' : `마이크 녹음 중${micName ? ' · ' + micName : ''}`;
+  if (!fromSystem) fillMics();
+  if ($('#model').value === 'chrome') startChromeRec(stream.getAudioTracks()[0], sess);
   recBtn.classList.add('on');
   $('#fileLabel').style.pointerEvents = 'none'; $('#fileLabel').style.opacity = .4;
   t0 = Date.now();
-  timerInt = setInterval(() => (timerEl.textContent = fmt((Date.now() - t0) / 1000)), 250);
+  timerInt = setInterval(() => { timerEl.textContent = fmt((Date.now() - t0) / 1000); checkSilence(); }, 250);
   updateQueue();
+}
+
+// ---------- Chrome 내장 음성 인식 (기기 안에서 처리) ----------
+// Chrome이 내려받아 둔 언어팩으로 말하는 즉시 글자가 나온다. 소리를 밖으로 보내지 않게 processLocally만 쓴다.
+// 기기·버전에 따라 시작하자마자 끝나는 경우가 있어서, 안 되면 그동안 모아 둔 구간부터 Whisper로 넘긴다.
+const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+const canChromeRec = !!SpeechRec?.available && 'processLocally' in SpeechRec.prototype;
+let chromeRec = null;
+function startChromeRec(track, sess) {
+  const sid = cur.id, short = $('#lang').value === 'en' ? 'en' : 'ko', lang = short === 'en' ? 'en-US' : 'ko-KR';
+  let held = [], started = false, stopped = false, quickEnds = 0, beganAt = 0, rec = null, lineAt = null, giveUp = null;
+  const now = () => recTotal / SR;
+  const me = {
+    hold(s, t) { if (!started) held.push([s, t]); },
+    stop() { stopped = true; clearTimeout(giveUp); if (!started) { fail(); return; } try { rec.stop(); } catch {} chromeRec = null; },
+  };
+  const clearInterim = () => { if (interim?.chrome) { interim = null; } };
+  function fail(why) {
+    if (chromeRec !== me) return;
+    chromeRec = null; clearTimeout(giveUp); clearInterim();
+    if (rec) { rec.onend = rec.onresult = rec.onerror = null; try { rec.abort(); } catch {} }
+    for (const [s, t] of held) sendSegment(s, t, sess);
+    held = [];
+    if (why) warn('Chrome 내장 음성 인식을 쓸 수 없어서 Whisper로 바꿨어요. (' + why + ')');
+    warnHold = why ? Date.now() + 8000 : 0;
+    updateQueue();
+  }
+  function open() {
+    rec = new SpeechRec();
+    rec.lang = lang; rec.continuous = true; rec.interimResults = true; rec.processLocally = true;
+    beganAt = Date.now();
+    rec.onstart = () => { started = true; held = []; clearTimeout(giveUp); };
+    rec.onresult = (e) => {
+      quickEnds = 0;
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        const r = e.results[i], text = applyLearned(r[0].transcript.trim());
+        if (!text) continue;
+        lineAt ??= Math.max(0, now() - 1);
+        if (r.isFinal) {
+          const line = { t: lineAt, lang: short, text };
+          lineAt = null; clearInterim();
+          withLines(sid, (ls) => ls.push(line));
+        } else if (cur.id === sid) {
+          if (!interim?.chrome) interim = { t: lineAt, el: pendingEl(lineAt, ''), sid, chrome: true };
+          interim.el.querySelector('.text').textContent = text + ' …';
+          render();
+        }
+      }
+      updateQueue();
+    };
+    rec.onerror = (e) => { if (['not-allowed', 'service-not-allowed', 'language-not-supported', 'audio-capture'].includes(e.error)) fail(e.error); };
+    // 조용하면 Chrome이 스스로 끝내므로 다시 연다. 열자마자 끝나기를 되풀이하면 포기한다
+    rec.onend = () => {
+      clearInterim();
+      if (stopped || chromeRec !== me) return;
+      quickEnds = Date.now() - beganAt < 2500 ? quickEnds + 1 : 0;
+      if (quickEnds >= 2) return fail('시작하자마자 끝남');
+      open();
+    };
+    try { rec.start(track); } catch (err) { fail(err.message); }
+  }
+  chromeRec = me;
+  giveUp = setTimeout(() => fail('응답 없음'), 8000);
+  Promise.resolve(SpeechRec.available({ langs: [lang], processLocally: true })).then((a) => {
+    if (chromeRec !== me) return;
+    if (a !== 'available') return fail('언어팩이 없음');
+    open();
+  }, (err) => fail(err.message));
 }
 
 function stopRec() {
   recording = false;
   clearInterval(timerInt);
   clearTimeout(watchdog);
+  $('#source').disabled = $('#mic').disabled = false;
+  $('#srcNow').textContent = '';
+  warn('');
   segmenter?.flush();
+  chromeRec?.stop();
   if (session) { runPrecise(session); session = null; }
   node?.disconnect(); ctx?.close();
   flushPcm();
@@ -1355,7 +1563,11 @@ function stopRec() {
   updateQueue();
 }
 
-recBtn.onclick = () => (recording ? stopRec() : startRec());
+recBtn.onclick = () => {
+  if (recording) return stopRec();
+  if (starting) { startToken++; setStarting(false); warn(''); updateQueue(); return; }
+  startRec();
+};
 
 // 화면이 꺼졌다 켜지면 화면 켜짐 유지를 다시 요청
 document.addEventListener('visibilitychange', async () => {
@@ -1422,12 +1634,20 @@ $('#clear').onclick = async () => {
 const canCaptureSystem = !!navigator.mediaDevices?.getDisplayMedia && !/Android|iPhone|iPad/i.test(navigator.userAgent);
 if (!canCaptureSystem) $('#source option[value=system]').remove();
 $('#source').value = canCaptureSystem ? store.get('source', 'mic') : 'mic';
-$('#source').onchange = () => store.set('source', $('#source').value);
+$('#source').onchange = () => { store.set('source', $('#source').value); syncSource(); };
+$('#mic').onchange = () => store.set('mic', $('#mic').value);
+navigator.mediaDevices?.addEventListener?.('devicechange', () => { if (!recording && !starting) fillMics(); });
+fillMics();
+if (!canChromeRec) $('#model option[value=chrome]').remove();
 $('#lang').value = store.get('lang', 'auto');
 $('#model').value = store.get('model', 'onnx-community/whisper-base');
+if (!$('#model').value) $('#model').value = 'onnx-community/whisper-base';
 $('#lang').onchange = () => store.set('lang', $('#lang').value);
 $('#device').value = store.get('device', 'auto');
-$('#device').addEventListener('change', () => { store.set('gpuSlow', ''); gpuFallback = false; });
+$('#device').addEventListener('change', () => {
+  for (const o of $('#model').options) store.set(slowKey(o.value), '');
+  gpuFallback = false;
+});
 $('#model').onchange = $('#device').onchange = () => {
   if (recording) stopRec();
   store.set('model', $('#model').value);
