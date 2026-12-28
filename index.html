@@ -123,6 +123,7 @@
     margin: 0 16px 8px; padding: 8px 12px; font: inherit; font-weight: 600; color: inherit;
     background: var(--card); border: 1px solid var(--line); border-radius: 10px;
   }
+  .bm { display: inline-block; padding: 8px 16px; border-radius: 9px; background: var(--accent); color: #fff; font-size: 15px; font-weight: 600; text-decoration: none; cursor: grab; }
   #title::placeholder { font-weight: 400; color: var(--muted); }
   /* 무엇을 녹음하는지, 소리가 들어오는지 알림 */
   .clock { display: flex; align-items: center; gap: 10px; min-width: 0; }
@@ -186,7 +187,7 @@
   <select id="prate" aria-label="재생 속도"><option value="0.75">0.75×</option><option value="1" selected>1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option></select>
   <audio id="audio" preload="auto"></audio>
 </div>
-<input id="title" type="text" maxlength="120" autocomplete="off" aria-label="제목" placeholder="제목 (예: 주일예배 설교 - 에벤에셀)">
+<input id="title" type="text" maxlength="120" autocomplete="off" aria-label="제목" placeholder="제목 또는 유튜브 주소 붙여넣기">
 <main id="transcript"></main>
 <footer>
   <button id="rec" disabled aria-label="녹음"><span class="dot"></span><span class="sq"></span></button>
@@ -201,9 +202,18 @@
       <label id="fileLabel">파일 전사<input id="file" type="file" accept="audio/*,video/*"></label>
       <button id="learnBtn">고친 말</button>
       <button id="clear">지우기</button>
+      <button id="bmBtn">제목 북마크</button>
     </div>
   </div>
 </footer>
+
+<dialog id="bmDlg">
+  <h2>제목 북마크</h2>
+  <p>아래 버튼을 북마크바로 끌어다 놓으세요. 북마크바가 안 보이면 Ctrl+Shift+B를 누르세요.
+     유튜브를 보다가 그 북마크를 누르면, 제목이 채워진 전사기가 새 탭으로 열려요.</p>
+  <p><a id="bmLink" class="bm" href="#">전사하기</a></p>
+  <div class="row"><button id="bmClose">닫기</button></div>
+</dialog>
 
 <dialog id="recDlg">
   <h2>녹음 목록</h2>
@@ -1092,6 +1102,52 @@ titleEl.addEventListener('input', () => {
   cur.name = titleEl.value.trim();
   persist();
 });
+function setTitle(name) { titleEl.value = cur.name = name.slice(0, 120); persist(); }
+
+// 유튜브 주소를 붙여넣으면 영상 제목으로 바꾼다. 제목은 유튜브의 공개 주소(oEmbed)에서 가져온다.
+function youtubeId(s) {
+  const m = s.trim().match(/^(?:https?:\/\/)?(?:(?:www|m|music)\.)?(?:youtu\.be\/|youtube\.com\/(?:watch\?(?:\S*&)?v=|live\/|shorts\/|embed\/))([\w-]{11})(?:[?&#\/]\S*)?$/);
+  return m && m[1];
+}
+titleEl.addEventListener('paste', async (e) => {
+  const url = e.clipboardData.getData('text').trim().slice(0, 120), full = e.clipboardData.getData('text'), vid = youtubeId(full);
+  if (!vid) return; // 주소가 아니면 보통 붙여넣기
+  e.preventDefault();
+  setTitle(url);
+  const sid = cur.id;
+  titleEl.setAttribute('aria-busy', 'true');
+  let name = '';
+  try {
+    const r = await fetch('https://www.youtube.com/oembed?format=json&url=' + encodeURIComponent('https://www.youtube.com/watch?v=' + vid), { signal: AbortSignal.timeout(8000) });
+    if (r.ok) name = ((await r.json()).title || '').trim();
+  } catch {}
+  titleEl.removeAttribute('aria-busy');
+  if (!name) { statusEl.textContent = '영상 제목을 가져오지 못했어요. 주소를 그대로 뒀으니 직접 고쳐 주세요'; return; }
+  // 기다리는 동안 사용자가 고쳤으면 건드리지 않는다. 그 사이 녹음을 시작했으면 주소가 새 녹음으로 옮겨가 있다
+  if (cur.name === url) return setTitle(name);
+  if (cur.id === sid) return;
+  const s = await getSession(sid).catch(() => null);
+  if (s && s.name === url) { s.name = name.slice(0, 120); putSession(s).catch(() => {}); }
+});
+
+// 북마크로 열면 주소 끝의 #title=…에 제목이 들어 있다 (# 뒤는 서버로 보내지지 않는다)
+function titleFromHash() {
+  const m = location.hash.match(/^#title=(.+)$/);
+  if (!m) return;
+  history.replaceState(null, '', location.pathname + location.search);
+  let name = '';
+  try { name = decodeURIComponent(m[1]).trim(); } catch {}
+  if (!name || recording || starting) return;
+  if (isBlank()) setTitle(name); else { newSession('empty', name.slice(0, 120)); loadPlayer(); updateQueue(); }
+}
+addEventListener('hashchange', titleFromHash);
+
+const BOOKMARK = `(()=>{const t=document.title.replace(/^\\(\\d+\\)\\s*/,'').replace(/\\s*-\\s*YouTube$/,'');window.open('${location.origin + location.pathname.replace(/index\.html$/, '')}#title='+encodeURIComponent(t),'_blank')})()`;
+$('#bmLink').href = 'javascript:' + encodeURIComponent(BOOKMARK);
+$('#bmLink').onclick = (e) => { e.preventDefault(); alert('누르지 말고 북마크바로 끌어다 놓으세요.'); };
+$('#bmBtn').onclick = () => $('#bmDlg').showModal();
+$('#bmClose').onclick = () => $('#bmDlg').close();
+
 titleEl.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) titleEl.blur(); });
 // 파일 이름에 쓸 수 없는 글자를 뺀다
 const fileTitle = (name, fallback) => (name || '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, ' ').replace(/\s+/g, ' ').trim().replace(/[. ]+$/, '').slice(0, 80) || fallback;
@@ -1719,7 +1775,7 @@ $('#precise').onchange = () => {
   stopPreciseWorker(); // 다음에 녹음을 멈출 때 새 설정으로 다시 준비한다
 };
 
-restoreSessions().then(updateQueue);
+restoreSessions().then(() => { titleFromHash(); updateQueue(); });
 updateQueue();
 startWorker();
 
